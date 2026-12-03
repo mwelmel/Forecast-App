@@ -38,6 +38,16 @@ class PilihModelUtamaResponse(BaseModel):
     message: str
     model_aktif: ModelMetricOut
 
+class PilihModelUtamaStatusResponse(BaseModel):
+    job_id: str | None = None
+    status: str  # idle | running | success | failed
+    metric_id: int | None = None
+    algorithm_name: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    message: str | None = None
+    model_aktif: ModelMetricOut | None = None
+
 class ProductEvaluationOption(BaseModel):
     product_code: str
     product_name: str | None = None

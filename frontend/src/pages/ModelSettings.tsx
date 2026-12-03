@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import { BrainCircuit, Check, ChevronDown, Package, RefreshCw, Search, Sigma, Target, TrendingDown } from 'lucide-react'
+import { BrainCircuit, Check, ChevronDown, Loader2, Package, RefreshCw, Search, Sigma, Target, TrendingDown } from 'lucide-react'
 import Chart from 'react-apexcharts'
 import type { ApexOptions } from 'apexcharts'
 import { Sidebar } from './Dashboard'
 import { apiRequest } from '../utils/api'
 import { RETRAIN_STARTED_EVENT, RETRAIN_STATUS_EVENT, formatDuration } from '../components/retrainStatus'
 import type { RetrainStatus } from '../components/retrainStatus'
+import { MODEL_SELECT_STARTED_EVENT, MODEL_SELECT_STATUS_EVENT } from '../components/modelSelectStatus'
+import type { ModelSelectStatus } from '../components/modelSelectStatus'
 import './ModelSettings.css'
 
 type ModelMetric = {
@@ -450,6 +452,12 @@ function ModelSettings() {
   const [isRetraining, setIsRetraining] = useState(false)
   const handledJobRef = useRef<string | null>(null)
 
+  // Loading state spesifik untuk proses Pemilihan Model Utama (non-blocking & terpisah dari retrain)
+  const [isSelectingModel, setIsSelectingModel] = useState(false)
+  const [selectingAlgorithm, setSelectingAlgorithm] = useState<string | null>(null)
+  const isSubmittingSelectRef = useRef(false)
+  const handledSelectJobRef = useRef<string | null>(null)
+
   // State Evaluasi Model Per Produk (khusus super_user)
   const userRole = getCurrentUserRole()
   const isSuperUser = userRole === 'super_user' || userRole === 'admin'
@@ -470,13 +478,26 @@ function ModelSettings() {
     productListError ||
     (productEvalErrorState && productEvalErrorState.code === selectedProductCode ? productEvalErrorState.message : '')
 
-  // Saat halaman dibuka, cek apakah ada retraining yang masih berjalan
+  // Saat halaman dibuka, cek apakah ada retraining atau pemilihan model utama yang masih berjalan
   useEffect(() => {
     apiRequest<RetrainStatus>('/model/retrain/status')
       .then((status) => {
         setIsRetraining(status.status === 'running')
         // Hasil job lama yang sudah selesai tidak perlu diumumkan ulang di halaman ini
         if (status.status !== 'running' && status.job_id) handledJobRef.current = status.job_id
+      })
+      .catch(() => {})
+
+    apiRequest<ModelSelectStatus>('/model/pilih-utama/status')
+      .then((status) => {
+        const running = status.status === 'running'
+        setIsSelectingModel(running)
+        setSelectingAlgorithm(running ? status.algorithm_name : null)
+        if (running) {
+          window.dispatchEvent(new CustomEvent(MODEL_SELECT_STARTED_EVENT, { detail: status }))
+        } else if (status.job_id) {
+          handledSelectJobRef.current = status.job_id
+        }
       })
       .catch(() => {})
   }, [])
@@ -565,6 +586,38 @@ function ModelSettings() {
     return () => window.removeEventListener(RETRAIN_STATUS_EVENT, handleStatus)
   }, [loadMetrics])
 
+  // Terima update status pemilihan model utama dari ModelSelectNotifier (polling global)
+  useEffect(() => {
+    const handleSelectStatus = (event: Event) => {
+      const status = (event as CustomEvent<ModelSelectStatus>).detail
+      if (!status) return
+      const running = status.status === 'running'
+      setIsSelectingModel(running)
+      setSelectingAlgorithm(running ? status.algorithm_name : null)
+
+      if (running || !status.job_id) return
+      if (handledSelectJobRef.current === status.job_id) return
+      handledSelectJobRef.current = status.job_id
+
+      if (status.status === 'success') {
+        void loadMetrics()
+          .then(() => {
+            setErrorMessage('')
+            setFeedbackMessage(status.message ?? 'Model utama berhasil diperbarui.')
+          })
+          .catch((error: unknown) => {
+            setErrorMessage(error instanceof Error ? error.message : 'Metrik model gagal dimuat.')
+          })
+      } else if (status.status === 'failed') {
+        setFeedbackMessage('')
+        setErrorMessage(status.message ?? 'Model utama gagal diperbarui.')
+        void loadMetrics().catch(() => {})
+      }
+    }
+    window.addEventListener(MODEL_SELECT_STATUS_EVENT, handleSelectStatus)
+    return () => window.removeEventListener(MODEL_SELECT_STATUS_EVENT, handleSelectStatus)
+  }, [loadMetrics])
+
   useEffect(() => {
     const controller = new AbortController()
     const load = async () => {
@@ -616,22 +669,45 @@ function ModelSettings() {
     }
   }
 
-  const setPrimaryModel = async (metricId: number) => {
-    setIsBusy(true)
+  const setPrimaryModel = async (metric: ModelMetric) => {
+    // Cegah double-click maupun konflik pemilihan model lain saat proses masih berjalan
+    if (isSubmittingSelectRef.current || isSelectingModel || isRetraining) return
+    isSubmittingSelectRef.current = true
+    setIsSelectingModel(true)
+    setSelectingAlgorithm(metric.algorithm_name)
+    setIsModelMenuOpen(false)
     setErrorMessage('')
     setFeedbackMessage('')
     try {
-      const result = await apiRequest<{ message: string }>('/model/pilih-utama', {
+      const result = await apiRequest<ModelSelectStatus>('/model/pilih-utama', {
         method: 'POST',
-        body: JSON.stringify({ metric_id: metricId }),
+        body: JSON.stringify({ metric_id: metric.metric_id }),
       })
-      await loadMetrics()
-      setFeedbackMessage(result.message)
-      setIsModelMenuOpen(false)
+      const running = result.status === 'running'
+      setIsSelectingModel(running)
+      setSelectingAlgorithm(running ? (result.algorithm_name ?? metric.algorithm_name) : null)
+      window.dispatchEvent(new CustomEvent(MODEL_SELECT_STARTED_EVENT, { detail: result }))
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Model utama gagal diperbarui.')
+      const msg = error instanceof Error ? error.message : 'Model utama gagal diperbarui.'
+      setIsSelectingModel(false)
+      setSelectingAlgorithm(null)
+      setErrorMessage(msg)
+      window.dispatchEvent(
+        new CustomEvent(MODEL_SELECT_STARTED_EVENT, {
+          detail: {
+            job_id: null,
+            status: 'failed',
+            metric_id: metric.metric_id,
+            algorithm_name: metric.algorithm_name,
+            started_at: null,
+            finished_at: null,
+            message: msg,
+            model_aktif: null,
+          } satisfies ModelSelectStatus,
+        }),
+      )
     } finally {
-      setIsBusy(false)
+      isSubmittingSelectRef.current = false
     }
   }
 
@@ -644,12 +720,31 @@ function ModelSettings() {
           <header className="settings-heading">
             <div><h2>Atur Prediksi &amp; Model</h2><p>Kelola model prediksi berdasarkan evaluasi hasil pelatihan.</p></div>
             <div className="settings-actions">
-              <button className="retrain-button" type="button" onClick={() => void retrainModel()} disabled={isBusy || isRetraining}>
+              <button className="retrain-button" type="button" onClick={() => void retrainModel()} disabled={isBusy || isRetraining || isSelectingModel}>
                 <RefreshCw aria-hidden="true" />{isBusy ? 'Memproses...' : isRetraining ? 'Retraining berjalan...' : 'Retrain Model (Latih Ulang)'}
               </button>
               <div className="model-picker">
-                <button className="primary-model-button" type="button" aria-expanded={isModelMenuOpen} aria-haspopup="listbox" onClick={() => setIsModelMenuOpen((open) => !open)} disabled={isBusy || metrics.length === 0}>
-                  <BrainCircuit aria-hidden="true" />Pilih Model Utama<ChevronDown aria-hidden="true" />
+                <button
+                  className="primary-model-button"
+                  type="button"
+                  aria-expanded={isModelMenuOpen}
+                  aria-haspopup="listbox"
+                  aria-busy={isSelectingModel}
+                  onClick={() => setIsModelMenuOpen((open) => !open)}
+                  disabled={isSelectingModel || isRetraining || metrics.length === 0}
+                >
+                  {isSelectingModel ? (
+                    <>
+                      <Loader2 className="spin" aria-hidden="true" />
+                      <span>Memilih Model Utama...</span>
+                    </>
+                  ) : (
+                    <>
+                      <BrainCircuit aria-hidden="true" />
+                      <span>Pilih Model Utama</span>
+                      <ChevronDown aria-hidden="true" />
+                    </>
+                  )}
                 </button>
                 {isModelMenuOpen && (
                   <div className="model-menu" role="listbox" aria-label="Pilih model utama">
@@ -660,8 +755,8 @@ function ModelSettings() {
                         role="option"
                         aria-selected={metric.is_active}
                         key={metric.metric_id}
-                        onClick={() => void setPrimaryModel(metric.metric_id)}
-                        disabled={isBusy}
+                        onClick={() => void setPrimaryModel(metric)}
+                        disabled={isSelectingModel || isRetraining}
                       >
                         {formatAlgorithm(metric.algorithm_name)}
                         {metric.is_active && <><span>(aktif)</span><Check aria-hidden="true" /></>}
@@ -673,6 +768,14 @@ function ModelSettings() {
             </div>
           </header>
 
+          {isSelectingModel && (
+            <p className="settings-feedback selecting" role="status" aria-live="polite">
+              <Loader2 className="spin settings-inline-spinner" aria-hidden="true" />
+              <span>
+                Sedang memproses pemilihan <strong>{selectingAlgorithm ? formatAlgorithm(selectingAlgorithm) : 'model utama'}</strong>. Anda tetap dapat berinteraksi atau berpindah ke halaman lain.
+              </span>
+            </p>
+          )}
           {errorMessage && <p className="settings-feedback error" role="alert">{errorMessage}</p>}
           {feedbackMessage && <p className="settings-feedback" role="status">{feedbackMessage}</p>}
 

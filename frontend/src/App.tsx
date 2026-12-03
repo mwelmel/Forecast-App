@@ -11,13 +11,15 @@ import PredictionHistory from './pages/PredictionHistory'
 
 import ProtectedRoute from './components/ProtectedRoute'
 import RetrainNotifier from './components/RetrainNotifier'
+import ModelSelectNotifier from './components/ModelSelectNotifier'
 
 
 function App() {
   return (
     <BrowserRouter>
-      {/* Notifikasi retraining global, tetap aktif walaupun user pindah halaman */}
+      {/* Notifikasi retraining & pemilihan model utama global, tetap aktif walaupun user pindah halaman */}
       <RetrainNotifier />
+      <ModelSelectNotifier />
       <Routes>
 
         {/* Halaman yang bisa diakses User dan Super User */}

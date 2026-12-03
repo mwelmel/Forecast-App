@@ -229,16 +229,19 @@ def generate_forecasts_for_all_products(
         if hasattr(model_produk, "n_jobs"):
             model_produk.n_jobs = 1
 
-        # A. Simpan prediksi historis pada periode yang sudah punya data aktual (untuk halaman Riwayat Prediksi)
+        # A. Simpan prediksi historis pada seluruh periode yang sudah punya data aktual (untuk halaman Riwayat Prediksi)
         df_feat = add_lag_and_moving_average(df_hist.copy())
         df_feat = handle_missing_values(df_feat, verbose=False)
         if not df_feat.empty:
-            df_eval = df_feat.tail(horizon)
-            hist_preds = np.maximum(0.0, model_produk.predict(df_eval[FEATURES]))
-            for (_, row_eval), pred_val in zip(df_eval.iterrows(), hist_preds):
-                hist_period_dt = pd.Timestamp(row_eval["PERIOD_MO"]).to_pydatetime()
+            hist_preds = np.maximum(0.0, model_produk.predict(df_feat[FEATURES]))
+            for period_val, sales_val, pred_val in zip(
+                df_feat["PERIOD_MO"].tolist(),
+                df_feat["SALES_QTY"].tolist(),
+                hist_preds.tolist(),
+            ):
+                hist_period_dt = pd.Timestamp(period_val).to_pydatetime()
                 hist_key = (product.product_id, hist_period_dt.date())
-                actual_val = float(row_eval["SALES_QTY"])
+                actual_val = float(sales_val)
                 rounded_pred = round(float(pred_val), 2)
 
                 if hist_key in existing_map:
@@ -535,6 +538,17 @@ def get_prediction_history(
             backfill_started = start_history_backfill()
         # Fallback ke seluruh data prediksi di DB jika baris historis sedang di-backfill
         base_query = _build_base_query(require_actual=False)
+    else:
+        # Jika data prediksi historis sebelumnya hanya tersimpan sebagian (tail 6 bulan)
+        # sehingga tahun awal di sales_data belum ter-cover, jalankan backfill penuh sekali.
+        min_sales_yr = db.query(func.min(sales_year)).scalar()
+        min_pred_yr = base_query.with_entities(func.min(pred_year)).scalar()
+        if (
+            min_sales_yr is not None
+            and min_pred_yr is not None
+            and int(min_pred_yr) > int(min_sales_yr) + 1
+        ):
+            backfill_started = start_history_backfill()
 
     # Daftar produk untuk dropdown filter
     products_list = [

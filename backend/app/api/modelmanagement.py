@@ -20,6 +20,7 @@ from app.core.database import SessionLocal, get_db
 from app.dependencies.authorization import get_current_user
 
 from app.models.ModelMetric import Modelmetrics
+from app.models.Prediction import Predictions
 from app.models.Product import Products
 from app.models.Sales import Sales_data
 from app.api.Prediction import clear_encoder_cache, generate_forecasts_for_all_products
@@ -27,6 +28,7 @@ from app.schemas.Modelmetric import (
     ModelMetricOut,
     PilihModelUtamaRequest,
     PilihModelUtamaResponse,
+    PilihModelUtamaStatusResponse,
     ProductEvaluationOption,
     ProductEvaluationResponse,
     ProductMetricItem,
@@ -305,6 +307,13 @@ def _run_retrain_job(job_id: str, user_id: int):
 
 @router.post("/retrain", response_model=RetrainStatusResponse)
 def retrain_model(current_user=Depends(require_admin)):
+    with _select_lock:
+        if _select_state["status"] == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="Pemilihan model utama sedang diproses. Tunggu hingga selesai sebelum melakukan retraining.",
+            )
+
     # Mulai retraining di background lalu langsung balas status "running"
     job_id = None
     with _retrain_lock:
@@ -455,11 +464,112 @@ def _retrain_core(db: Session, user_id: int) -> RetrainResponse:
     )
 
 
-@router.post("/pilih-utama", response_model=PilihModelUtamaResponse)
+# Status pemilihan model utama di background agar non-blocking walaupun user berpindah halaman
+_select_lock = threading.RLock()
+_select_state: dict = {
+    "job_id": None,
+    "status": "idle",  # idle | running | success | failed
+    "metric_id": None,
+    "algorithm_name": None,
+    "started_at": None,
+    "finished_at": None,
+    "message": None,
+    "model_aktif": None,
+}
+
+
+def _select_snapshot() -> dict:
+    with _select_lock:
+        return dict(_select_state)
+
+
+def _run_select_model_job(job_id: str, metric_id: int):
+    # Jalan di thread terpisah dengan session DB sendiri agar tidak terputus saat user pindah halaman
+    db = SessionLocal()
+    prev_active_id: int | None = None
+    try:
+        prev_active = (
+            db.query(Modelmetrics)
+            .filter(Modelmetrics.is_active.is_(True))
+            .first()
+        )
+        if prev_active is not None:
+            prev_active_id = prev_active.metric_id
+
+        target = (
+            db.query(Modelmetrics)
+            .filter(Modelmetrics.metric_id == metric_id)
+            .first()
+        )
+        if target is None:
+            raise HTTPException(
+                status_code=404, detail="Baris model_metrics tidak ditemukan."
+            )
+
+        # Generate forecast untuk seluruh produk terlebih dahulu sebelum mengubah status is_active
+        generate_forecasts_for_all_products(
+            db=db,
+            active_model=target,
+            horizon=6,
+        )
+
+        # Hanya aktifkan model terpilih (dan nonaktifkan lainnya) setelah seluruh proses berhasil
+        db.query(Modelmetrics).filter(Modelmetrics.metric_id != target.metric_id).update(
+            {Modelmetrics.is_active: False},
+            synchronize_session=False,
+        )
+        target.is_active = True
+        db.commit()
+        db.refresh(target)
+
+        validated = ModelMetricOut.model_validate(target).model_dump(mode="json")
+        with _select_lock:
+            if _select_state["job_id"] == job_id:
+                _select_state.update(
+                    status="success",
+                    finished_at=datetime.now(),
+                    message=f"Model '{target.algorithm_name}' sekarang aktif.",
+                    model_aktif=validated,
+                )
+        print(f"[PilihModelUtama] Job {job_id} selesai: '{target.algorithm_name}' aktif.")
+    except Exception as e:
+        db.rollback()
+        if prev_active_id is not None and prev_active_id != metric_id:
+            try:
+                db.query(Predictions).filter(Predictions.metric_id == metric_id).update(
+                    {Predictions.metric_id: prev_active_id},
+                    synchronize_session=False,
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+
+        detail = e.detail if isinstance(e, HTTPException) else (str(e) or repr(e))
+        with _select_lock:
+            if _select_state["job_id"] == job_id:
+                _select_state.update(
+                    status="failed",
+                    finished_at=datetime.now(),
+                    message=str(detail),
+                    model_aktif=None,
+                )
+        print(f"[PilihModelUtama] Job {job_id} gagal: {detail}")
+    finally:
+        db.close()
+
+
+@router.post("/pilih-utama", response_model=PilihModelUtamaStatusResponse)
 def pilih_model_utama(
     payload: PilihModelUtamaRequest,
     db: Session = Depends(get_db),
 ):
+    with _retrain_lock:
+        if _retrain_state["status"] == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="Proses retraining sedang berlangsung. Pilih model utama setelah retraining selesai.",
+            )
+
     target = (
         db.query(Modelmetrics)
         .filter(Modelmetrics.metric_id == payload.metric_id)
@@ -471,30 +581,44 @@ def pilih_model_utama(
             status_code=404, detail="Baris model_metrics tidak ditemukan."
         )
 
-    # Nonaktifkan semua model yang sebelumnya aktif
-    db.query(Modelmetrics).update({Modelmetrics.is_active: False})
+    with _select_lock:
+        if _select_state["status"] == "running":
+            # Skenario D: Double-click pada model yang sama -> kembalikan proses yang sedang berjalan (tanpa duplikasi)
+            if _select_state["metric_id"] == target.metric_id:
+                return dict(_select_state)
+            # Skenario E: Konflik memilih model berbeda saat proses sebelumnya belum selesai
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Pemilihan model '{_select_state['algorithm_name']}' masih sedang diproses. "
+                    "Mohon tunggu hingga proses selesai sebelum memilih model lain."
+                ),
+            )
 
-    # Aktifkan model yang dipilih
-    target.is_active = True
-
-    db.commit()
-    db.refresh(target)
-
-    # Generate forecast otomatis setelah model utama dipilih.
-    try:
-        forecast_result = generate_forecasts_for_all_products(
-            db=db,
-            active_model=target,
-            horizon=6,
+        job_id = uuid.uuid4().hex
+        _select_state.update(
+            job_id=job_id,
+            status="running",
+            metric_id=target.metric_id,
+            algorithm_name=target.algorithm_name,
+            started_at=datetime.now(),
+            finished_at=None,
+            message=f"Sedang memproses pemilihan model utama ({target.algorithm_name})...",
+            model_aktif=None,
         )
-    except Exception:
-        db.rollback()
-        raise
 
-    return PilihModelUtamaResponse(
-        message=f"Model '{target.algorithm_name}' sekarang aktif.",
-        model_aktif=ModelMetricOut.model_validate(target),
-    )
+    threading.Thread(
+        target=_run_select_model_job,
+        args=(job_id, target.metric_id),
+        daemon=True,
+    ).start()
+
+    return _select_snapshot()
+
+
+@router.get("/pilih-utama/status", response_model=PilihModelUtamaStatusResponse)
+def get_pilih_model_utama_status():
+    return _select_snapshot()
 
 
 @router.get("/metrics", response_model=list[ModelMetricOut])

@@ -16,6 +16,7 @@
   font-family: 'Plus Jakarta Sans', sans-serif;
 }
 .retrain-toast.running { border-color: #5b58ad; }
+.retrain-toast + .retrain-toast { bottom: 136px; }
 .retrain-toast.success { border-color: #9fd3ae; background: #f3fbf5; }
 .retrain-toast.failed { border-color: #f0c5c5; background: #fff4f4; }
 .retrain-toast-icon svg { width: 22px; height: 22px; display: block; }
